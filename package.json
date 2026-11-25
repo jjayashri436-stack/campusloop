@@ -1,0 +1,13 @@
+{
+  "name": "campusloop",
+  "version": "1.0.0",
+  "description": "CampusLoop - Student Skill Sharing Platform",
+  "main": "app.py",
+  "scripts": {
+    "start": "gunicorn app:app",
+    "build": "pip install -r requirements.txt"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
