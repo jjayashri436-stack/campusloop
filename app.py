@@ -1,76 +1,59 @@
 import os
-import json
 import uuid
 from datetime import datetime
-from flask import Flask, jsonify, request, send_from_directory, render_template
+from flask import Flask, jsonify, request, render_template
+import supabase_db as db
 
 app = Flask(__name__, template_folder='templates', static_folder='static')
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, 'data')
-
-COLLEGES_FILE = os.path.join(DATA_DIR, 'colleges.json')
-STUDENTS_FILE = os.path.join(DATA_DIR, 'students.json')
-SKILLS_FILE = os.path.join(DATA_DIR, 'skills.json')
-REQUESTS_FILE = os.path.join(DATA_DIR, 'requests.json')
-
-def read_json(path, default=None):
-    if not os.path.exists(path):
-        return default if default is not None else []
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"Error reading {path}: {e}")
-        return default if default is not None else []
-
-def write_json(path, data):
-    try:
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        return True
-    except Exception as e:
-        print(f"Error writing {path}: {e}")
-        return False
 
 def get_current_user():
-    students = read_json(STUDENTS_FILE, [])
+    students = db.get_all('students')
     for stu in students:
         if stu.get('isCurrentUser'):
             return stu
-    # Fallback to first student if not set
     if students:
+        db.update_row('students', 'id', students[0]['id'], {'isCurrentUser': True})
         students[0]['isCurrentUser'] = True
-        write_json(STUDENTS_FILE, students)
         return students[0]
     return None
+
 
 # --- Static & Page Serving ---
 @app.route('/')
 def index():
     return render_template('index.html')
 
+
+# --- Health & Supabase Status ---
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    """Reports server and Supabase connection status."""
+    return jsonify({"success": True, "database": db.check_connection()})
+
+
 # --- API Endpoints ---
 
 @app.route('/api/colleges', methods=['GET'])
 def get_colleges():
     """Returns the country -> city -> college hierarchy."""
-    colleges_data = read_json(COLLEGES_FILE, [])
+    colleges_data = db.get_all('colleges')
     return jsonify({"success": True, "data": colleges_data})
+
 
 @app.route('/api/stats', methods=['GET'])
 def get_stats():
     """Returns platform high-level metrics."""
-    students = read_json(STUDENTS_FILE, [])
-    skills = read_json(SKILLS_FILE, [])
-    requests_list = read_json(REQUESTS_FILE, [])
-    colleges_data = read_json(COLLEGES_FILE, [])
-    
+    students = db.get_all('students')
+    skills = db.get_all('skills')
+    requests_list = db.get_all('requests')
+    colleges_data = db.get_all('colleges')
+
     total_colleges = 0
     for country in colleges_data:
         for city in country.get('cities', []):
             total_colleges += len(city.get('colleges', []))
-            
+
     completed_exchanges = sum(1 for r in requests_list if r.get('status') == 'Completed') + 86
 
     return jsonify({
@@ -84,6 +67,7 @@ def get_stats():
         }
     })
 
+
 @app.route('/api/current-user', methods=['GET'])
 def current_user_api():
     """Returns currently active user profile."""
@@ -92,82 +76,74 @@ def current_user_api():
         return jsonify({"success": False, "message": "No active user found"}), 404
     return jsonify({"success": True, "user": user})
 
+
 @app.route('/api/current-user/switch/<student_id>', methods=['POST'])
 def switch_user(student_id):
     """Switch active user for testing peer-to-peer exchanges seamlessly."""
-    students = read_json(STUDENTS_FILE, [])
-    found = False
+    students = db.get_all('students')
+    target = next((s for s in students if s['id'] == student_id), None)
+    if not target:
+        return jsonify({"success": False, "message": "Student not found"}), 404
+
     for s in students:
-        if s['id'] == student_id:
-            s['isCurrentUser'] = True
-            found = True
-        else:
-            s['isCurrentUser'] = False
-            
-    if found:
-        write_json(STUDENTS_FILE, students)
-        return jsonify({"success": True, "message": "Switched active student"})
-    return jsonify({"success": False, "message": "Student not found"}), 404
+        should_be_current = (s['id'] == student_id)
+        if s.get('isCurrentUser') != should_be_current:
+            db.update_row('students', 'id', s['id'], {'isCurrentUser': should_be_current})
+
+    return jsonify({"success": True, "message": "Switched active student"})
+
 
 @app.route('/api/current-user/update', methods=['POST'])
 def update_profile():
     """Update current student profile."""
     payload = request.json or {}
-    students = read_json(STUDENTS_FILE, [])
-    curr = None
-    curr_idx = -1
-    
-    for i, s in enumerate(students):
-        if s.get('isCurrentUser'):
-            curr = s
-            curr_idx = i
-            break
-            
+    curr = get_current_user()
     if not curr:
         return jsonify({"success": False, "message": "No user to update"}), 404
 
-    # Update allowed fields
+    patch = {}
     for field in ['name', 'bio', 'college', 'city', 'country', 'department', 'year', 'avatar']:
         if field in payload and payload[field] is not None:
-            curr[field] = payload[field]
+            patch[field] = payload[field]
 
     if 'skillsTaught' in payload and isinstance(payload['skillsTaught'], list):
-        curr['skillsTaught'] = payload['skillsTaught']
+        patch['skillsTaught'] = payload['skillsTaught']
     if 'skillsLearning' in payload and isinstance(payload['skillsLearning'], list):
-        curr['skillsLearning'] = payload['skillsLearning']
+        patch['skillsLearning'] = payload['skillsLearning']
 
-    students[curr_idx] = curr
-    write_json(STUDENTS_FILE, students)
+    if patch:
+        db.update_row('students', 'id', curr['id'], patch)
+        curr.update(patch)
 
-    # Sync studentName & college in skills
-    skills = read_json(SKILLS_FILE, [])
-    updated_skills = False
+    # Sync studentName & college in skills owned by this user
+    skills = db.get_all('skills')
     for sk in skills:
         if sk.get('studentId') == curr['id']:
-            sk['studentName'] = curr['name']
-            sk['college'] = curr['college']
-            sk['city'] = curr['city']
-            sk['country'] = curr['country']
-            sk['studentAvatar'] = curr.get('avatar', sk.get('studentAvatar'))
-            updated_skills = True
-    if updated_skills:
-        write_json(SKILLS_FILE, skills)
+            skill_patch = {
+                'studentName': curr['name'],
+                'college': curr['college'],
+                'city': curr['city'],
+                'country': curr['country'],
+                'studentAvatar': curr.get('avatar', sk.get('studentAvatar', '')),
+            }
+            db.update_row('skills', 'id', sk['id'], skill_patch)
 
     return jsonify({"success": True, "user": curr, "message": "Profile updated successfully"})
+
 
 @app.route('/api/students', methods=['GET'])
 def get_students():
     """Filter and explore students."""
-    students = read_json(STUDENTS_FILE, [])
+    students = db.get_all('students')
     current_user = get_current_user() or {}
-    
+
     search = request.args.get('search', '').strip().lower()
     college = request.args.get('college', '').strip()
     city = request.args.get('city', '').strip()
     country = request.args.get('country', '').strip()
     department = request.args.get('department', '').strip()
     year = request.args.get('year', '').strip()
-    scope = request.args.get('scope', 'all') # 'all', 'same_campus', 'nearby', 'worldwide'
+    scope = request.args.get('scope', 'all')
     exclude_self = request.args.get('exclude_self', 'false').lower() == 'true'
 
     filtered = []
@@ -175,7 +151,6 @@ def get_students():
         if exclude_self and s.get('isCurrentUser'):
             continue
 
-        # Scope filtering
         if scope == 'same_campus' and current_user.get('college'):
             if s.get('college') != current_user.get('college'):
                 continue
@@ -186,7 +161,6 @@ def get_students():
             if s.get('city') == current_user.get('city'):
                 continue
 
-        # Direct filters
         if college and s.get('college', '').lower() != college.lower():
             continue
         if city and s.get('city', '').lower() != city.lower():
@@ -198,7 +172,6 @@ def get_students():
         if year and year.lower() not in s.get('year', '').lower():
             continue
 
-        # Search query across name, skills, department, college, bio
         if search:
             combined = " ".join([
                 s.get('name', ''),
@@ -215,38 +188,39 @@ def get_students():
 
     return jsonify({"success": True, "count": len(filtered), "data": filtered})
 
+
 @app.route('/api/students/<student_id>', methods=['GET'])
 def get_student_details(student_id):
-    students = read_json(STUDENTS_FILE, [])
+    students = db.get_all('students')
     student = next((s for s in students if s['id'] == student_id), None)
     if not student:
         return jsonify({"success": False, "message": "Student not found"}), 404
-        
-    skills = read_json(SKILLS_FILE, [])
+
+    skills = db.get_all('skills')
     student_skills = [sk for sk in skills if sk.get('studentId') == student_id]
-    
+
     return jsonify({
         "success": True,
         "student": student,
         "skills": student_skills
     })
 
+
 @app.route('/api/skills', methods=['GET'])
 def get_skills():
     """Explore and search skills."""
-    skills = read_json(SKILLS_FILE, [])
+    skills = db.get_all('skills')
     current_user = get_current_user() or {}
 
     search = request.args.get('search', '').strip().lower()
     category = request.args.get('category', '').strip()
     level = request.args.get('level', '').strip()
     mode = request.args.get('mode', '').strip()
-    scope = request.args.get('scope', 'all') # 'all', 'same_campus', 'nearby', 'worldwide'
+    scope = request.args.get('scope', 'all')
     college = request.args.get('college', '').strip()
 
     filtered = []
     for sk in skills:
-        # Scope filter
         if scope == 'same_campus' and current_user.get('college'):
             if sk.get('college') != current_user.get('college'):
                 continue
@@ -282,6 +256,7 @@ def get_skills():
 
     return jsonify({"success": True, "count": len(filtered), "data": filtered})
 
+
 @app.route('/api/skills/upload', methods=['POST'])
 def upload_skill():
     """Upload / register a new skill to teach."""
@@ -310,7 +285,6 @@ def upload_skill():
     else:
         topics = []
 
-    skills = read_json(SKILLS_FILE, [])
     new_skill = {
         "id": f"sk-{uuid.uuid4().hex[:8]}",
         "studentId": current_user['id'],
@@ -334,31 +308,30 @@ def upload_skill():
         "createdAt": datetime.now().strftime("%Y-%m-%d")
     }
 
-    skills.insert(0, new_skill)
-    write_json(SKILLS_FILE, skills)
+    db.insert_row('skills', new_skill)
 
-    # Also ensure it appears in current_user's skillsTaught list
-    students = read_json(STUDENTS_FILE, [])
-    for s in students:
-        if s['id'] == current_user['id']:
-            if title not in s.get('skillsTaught', []):
-                s.setdefault('skillsTaught', []).append(title)
-            break
-    write_json(STUDENTS_FILE, students)
+    taught = list(current_user.get('skillsTaught', []))
+    if title not in taught:
+        taught.append(title)
+        db.update_row('students', 'id', current_user['id'], {'skillsTaught': taught})
 
     return jsonify({"success": True, "skill": new_skill, "message": "Skill uploaded successfully!"})
+
 
 @app.route('/api/skills/<skill_id>', methods=['DELETE'])
 def delete_skill(skill_id):
     current_user = get_current_user()
-    skills = read_json(SKILLS_FILE, [])
-    initial_len = len(skills)
-    skills = [sk for sk in skills if not (sk['id'] == skill_id and sk.get('studentId') == current_user.get('id'))]
-    
-    if len(skills) < initial_len:
-        write_json(SKILLS_FILE, skills)
-        return jsonify({"success": True, "message": "Skill deleted successfully"})
-    return jsonify({"success": False, "message": "Skill not found or unauthorized"}), 404
+    if not current_user:
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+
+    skills = db.get_all('skills')
+    target = next((sk for sk in skills if sk['id'] == skill_id and sk.get('studentId') == current_user.get('id')), None)
+    if not target:
+        return jsonify({"success": False, "message": "Skill not found or unauthorized"}), 404
+
+    db.delete_row('skills', 'id', skill_id, extra_filter={'studentId': current_user.get('id')})
+    return jsonify({"success": True, "message": "Skill deleted successfully"})
+
 
 @app.route('/api/requests', methods=['GET'])
 def get_requests():
@@ -367,7 +340,7 @@ def get_requests():
     if not current_user:
         return jsonify({"success": False, "message": "No active user"}), 404
 
-    requests_list = read_json(REQUESTS_FILE, [])
+    requests_list = db.get_all('requests')
     received = [r for r in requests_list if r.get('receiverId') == current_user['id']]
     sent = [r for r in requests_list if r.get('senderId') == current_user['id']]
 
@@ -377,6 +350,7 @@ def get_requests():
         "sent": sent,
         "total": len(received) + len(sent)
     })
+
 
 @app.route('/api/requests/send', methods=['POST'])
 def send_request():
@@ -396,16 +370,15 @@ def send_request():
     if not receiver_id or not goal:
         return jsonify({"success": False, "message": "Receiver and learning goal are required"}), 400
 
-    students = read_json(STUDENTS_FILE, [])
+    students = db.get_all('students')
     receiver = next((s for s in students if s['id'] == receiver_id), None)
     if not receiver:
         return jsonify({"success": False, "message": "Teacher not found"}), 404
 
-    skills = read_json(SKILLS_FILE, [])
+    skills = db.get_all('skills')
     skill = next((sk for sk in skills if sk['id'] == skill_id), None)
     skill_title = skill['title'] if skill else "Skill Mentorship Exchange"
 
-    requests_list = read_json(REQUESTS_FILE, [])
     new_request = {
         "id": f"req-{uuid.uuid4().hex[:8]}",
         "senderId": current_user['id'],
@@ -426,10 +399,9 @@ def send_request():
         "exchangeLink": ""
     }
 
-    requests_list.insert(0, new_request)
-    write_json(REQUESTS_FILE, requests_list)
-
+    db.insert_row('requests', new_request)
     return jsonify({"success": True, "request": new_request, "message": "Learning request sent successfully!"})
+
 
 @app.route('/api/requests/<req_id>/status', methods=['PATCH'])
 def update_request_status(req_id):
@@ -439,22 +411,19 @@ def update_request_status(req_id):
     if new_status not in ['Pending', 'Accepted', 'Declined', 'Completed', 'Cancelled']:
         return jsonify({"success": False, "message": "Invalid status"}), 400
 
-    requests_list = read_json(REQUESTS_FILE, [])
-    target = None
-    for r in requests_list:
-        if r['id'] == req_id:
-            target = r
-            break
-
+    requests_list = db.get_all('requests')
+    target = next((r for r in requests_list if r['id'] == req_id), None)
     if not target:
         return jsonify({"success": False, "message": "Request not found"}), 404
 
-    target['status'] = new_status
+    patch = {'status': new_status}
     if new_status == 'Accepted' and not target.get('exchangeLink'):
-        target['exchangeLink'] = f"meet.campusloop.org/room-{uuid.uuid4().hex[:6]}"
+        patch['exchangeLink'] = f"meet.campusloop.org/room-{uuid.uuid4().hex[:6]}"
 
-    write_json(REQUESTS_FILE, requests_list)
+    db.update_row('requests', 'id', req_id, patch)
+    target.update(patch)
     return jsonify({"success": True, "request": target, "message": f"Request marked as {new_status}"})
+
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))

@@ -4,3 +4,8 @@ services:
     env: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app
+    envVars:
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        value: https://eustccfsaxdjvkwgbnvo.supabase.co
+      - key: NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+        value: sb_publishable_XbBWBjyLoW1oNbz7hv2J9w_Le0mtLED
